@@ -35,10 +35,23 @@ const tokensByUid = {};
 tokensS.docs.forEach(d => (tokensByUid[d.data().uid] ||= []).push(d.id));
 
 let total = 0;
+async function saveInbox(uids, title, body) {
+  // in-app inbox: every recipient gets a copy, even without push enabled
+  for (let i = 0; i < uids.length; i += 450) {
+    const batch = db.batch();
+    uids.slice(i, i + 450).forEach(u => batch.set(db.collection(`inbox/${u}/items`).doc(), { title, body, at: FieldValue.serverTimestamp(), read: false }));
+    await batch.commit();
+  }
+  await db.collection('sent_log').add({ title, body, users: uids.length, at: FieldValue.serverTimestamp() });
+}
+
 async function send(uids, title, body) {
+  uids = [...new Set(uids)];
   const tokens = [...new Set(uids.flatMap(u => tokensByUid[u] || []))];
   console.log(`→ ${title} | ${uids.length} users, ${tokens.length} devices`);
-  if (DRY || !tokens.length) return 0;
+  if (DRY || !uids.length) return 0;
+  await saveInbox(uids, title, body);
+  if (!tokens.length) return 0;
   let ok = 0;
   for (let i = 0; i < tokens.length; i += 500) {
     const batch = tokens.slice(i, i + 500);
