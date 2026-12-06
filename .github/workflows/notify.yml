@@ -1,0 +1,22 @@
+name: Al-Aamal notifications
+
+on:
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --omit=dev
+        working-directory: notifier
+      - run: node index.mjs
+        working-directory: notifier
+        env:
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
