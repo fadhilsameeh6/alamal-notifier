@@ -2,21 +2,28 @@ name: Al-Aamal notifications
 
 on:
   schedule:
-    - cron: '7 * * * *'
-  workflow_dispatch: {}
+    - cron: '*/10 * * * *'   # every 10 minutes (UTC); the script works in Baghdad time
+  workflow_dispatch:          # "Run workflow" button for testing
+    inputs:
+      full:
+        description: 'Full run (all reminders)'
+        type: boolean
+        default: false
 
 jobs:
   notify:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency: notifier      # never two runs at the same time
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 20
       - run: npm install --omit=dev
         working-directory: notifier
       - run: node index.mjs
         working-directory: notifier
         env:
           FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          FULL: ${{ inputs.full && '1' || '0' }}
