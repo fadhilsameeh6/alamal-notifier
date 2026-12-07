@@ -35,7 +35,9 @@ const CLOSE_H = 11;
 // full run about once an hour (also forced by FULL=1 from the manual "Run workflow" button)
 const metaRef = db.doc('notif_meta/run');
 const lastFull = (await metaRef.get()).data()?.lastFull?.toMillis?.() || 0;
-const FULL = process.env.FULL === '1' || now - lastFull >= 55 * 60e3;
+// first run of every clock hour (Baghdad) is a full run, so 10:00 / 12:00 / 13:00 alerts go out within ~10 minutes
+const hourOf = ms => Math.floor((ms + 3 * H) / H);
+const FULL = process.env.FULL === '1' || hourOf(now) !== hourOf(lastFull) || now - lastFull >= 55 * 60e3;
 console.log(FULL ? 'FULL run' : 'light run');
 
 const teamsS = await db.collection('teams').get();
