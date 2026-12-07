@@ -33,7 +33,11 @@ const [teamsS, playersS, adminsS, tokensS, paysS] = await Promise.all([
 ]);
 const teams = teamsS.docs.map(d => ({ id: d.id, ...d.data() }));
 const players = playersS.docs.map(d => ({ id: d.id, ...d.data() }));
-const adminIds = adminsS.docs.map(d => d.id);
+const admins = adminsS.docs.map(d => ({ id: d.id, ...d.data() }));
+const ownerIds = admins.filter(a => a.role === 'owner').map(a => a.id);
+const adminIds = admins.map(a => a.id);
+// owner + assistants who manage this day
+const adminsFor = teamId => admins.filter(a => a.role === 'owner' || (a.teams || []).includes(teamId)).map(a => a.id);
 const paid = new Set(paysS.docs.map(d => d.id));
 const tokensByUid = {};
 tokensS.docs.forEach(d => (tokensByUid[d.data().uid] ||= []).push(d.id));
@@ -62,7 +66,7 @@ async function send(uids, title, body) {
     const res = await fcm.sendEachForMulticast({
       tokens: batch,
       notification: { title, body },
-      webpush: { notification: { icon: APP_URL + '/icons/icon-192.png', dir: 'rtl', lang: 'ar' }, fcmOptions: { link: APP_URL } }
+      webpush: { notification: { icon: APP_URL + '/icons/logo-192.png', dir: 'rtl', lang: 'ar' }, fcmOptions: { link: APP_URL } }
     });
     ok += res.successCount;
     await Promise.all(res.responses.map((r, j) => {
@@ -114,6 +118,13 @@ for (const team of teams) {
         continue;
       }
 
+      // match opened to every category → tell all other active players (once)
+      if (match.openToAll && now >= opens && now < closes) {
+        const inSlot = new Set(slotMembers.map(p => p.id));
+        const others = players.filter(p => p.status === 'active' && !inSlot.has(p.id)).map(p => p.id);
+        await once(`openall_${mid}`, () => send(others, '📣 مباراة مفتوحة لكل الفئات', `${whenS}. التصويت مفتوح لجميع اللاعبين لهذه المباراة فقط – سجّل حضورك قبل 3 عصراً.`));
+      }
+
       const votes = votesS.docs.map(d => ({ id: d.id, ...d.data() }));
       const ins = votes.filter(v => v.status === 'in' && v.inAt).sort((a, c) => a.inAt.toMillis() - c.inAt.toMillis());
       const attending = ins.slice(0, max).map(v => v.id), waiting = ins.slice(max).map(v => v.id);
@@ -126,7 +137,7 @@ for (const team of teams) {
       }
       if (isToday && hour >= 12 && now < closes && attending.length < min) {
         // 3) noon: fewer than the minimum → non-voters and admins
-        await once(`low_${mid}`, () => send([...nonVoters, ...adminIds], '⚠️ العدد غير مكتمل', `${name}: الحاضرون ${attending.length} فقط من ${min}. صوّت قبل الساعة 3 عصراً.`));
+        await once(`low_${mid}`, () => send([...nonVoters, ...adminsFor(team.id)], '⚠️ العدد غير مكتمل', `${name}: الحاضرون ${attending.length} فقط من ${min}. صوّت قبل الساعة 3 عصراً.`));
       }
       if (isToday && hour >= 14 && now < closes && attending.length < max) {
         // 4) closing soon: under the maximum → non-voters
@@ -158,14 +169,15 @@ const bs = await db.collection('broadcasts').where('sent', '==', false).get();
 for (const d of bs.docs) {
   const x = d.data();
   const target = players.filter(p => ['active', 'inactive', 'injured', 'work'].includes(p.status) && (!x.teamIds?.length || (p.teams || []).some(t => x.teamIds.includes(t)))).map(p => p.id);
-  const count = await send([...new Set([...target, ...adminIds])], x.title, x.body);
+  const extraAdmins = x.teamIds?.length ? [...new Set(x.teamIds.flatMap(adminsFor))] : adminIds;
+  const count = await send([...new Set([...target, ...extraAdmins])], x.title, x.body);
   if (!DRY) await d.ref.update({ sent: true, count, sentAt: FieldValue.serverTimestamp() });
 }
 
 // 8) login-code resets requested by the admin
 const resets = await db.collection('code_resets').where('done', '==', false).get();
 for (const d of resets.docs) {
-  const { uid, name } = d.data();
+  const { uid, name, by } = d.data();
   const code = String(Math.floor(100000 + Math.random() * 900000));
   try {
     if (!DRY) {
@@ -174,7 +186,7 @@ for (const d of resets.docs) {
       await d.ref.update({ done: true, doneAt: FieldValue.serverTimestamp() });
     }
     console.log(`code reset: ${name || uid}`);
-    await send(adminIds, '🔑 كود جديد جاهز', `تم إنشاء كود جديد لـ ${name || 'اللاعب'}. أرسله له من زر 🔑 في صفحة اللاعبين.`);
+    await send([...new Set([...ownerIds, ...(by ? [by] : [])])], '🔑 كود جديد جاهز', `تم إنشاء كود جديد لـ ${name || 'اللاعب'}. أرسله له من زر 🔑 في صفحة اللاعبين.`);
   } catch (e) { console.error('reset failed', uid, e.message); }
 }
 
