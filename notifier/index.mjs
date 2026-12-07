@@ -66,7 +66,7 @@ async function send(uids, title, body) {
     const res = await fcm.sendEachForMulticast({
       tokens: batch,
       notification: { title, body },
-      webpush: { notification: { icon: APP_URL + '/icons/logo-192.png', dir: 'rtl', lang: 'ar' }, fcmOptions: { link: APP_URL } }
+      webpush: { notification: { icon: APP_URL + '/icons/v3-logo-192.png', dir: 'rtl', lang: 'ar' }, fcmOptions: { link: APP_URL } }
     });
     ok += res.successCount;
     await Promise.all(res.responses.map((r, j) => {
