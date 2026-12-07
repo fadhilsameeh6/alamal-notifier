@@ -21,6 +21,10 @@ const dom = b.getUTCDate();
 const monthKey = String(b.getUTCFullYear() * 100 + b.getUTCMonth() + 1);
 const isoDow = ms => ((new Date(ms).getUTCDay() + 6) % 7) + 1;
 const ymd = ms => { const d = new Date(ms); return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`; };
+const teamSlots = t => (Number(t.duration) === 2 ? [0, 1] : [0]);
+const slotCat = (t, i) => t.slots?.[i]?.category || t.category || '';
+const slotTime = (t, i) => { if (!t.time || !i) return t.time; const [h, m] = t.time.split(':').map(Number); return `${String((h + i) % 24).padStart(2, '0')}:${String(m).padStart(2, '0')}`; };
+const playerHours = (p, t) => p.hours?.[t.id] ?? [0, 1];
 const fmt12 = t => { if (!t) return ''; let [h, m] = t.split(':').map(Number); const s = h >= 12 ? 'م' : 'ص'; h = h % 12 || 12; return `${h}:${String(m).padStart(2, '0')} ${s}`; };
 
 const [teamsS, playersS, adminsS, tokensS, paysS] = await Promise.all([
@@ -36,13 +40,13 @@ tokensS.docs.forEach(d => (tokensByUid[d.data().uid] ||= []).push(d.id));
 
 let total = 0;
 async function saveInbox(uids, title, body) {
-  // in-app inbox: every recipient gets a copy, even without push enabled
+  // log first (with recipients, for read receipts), then an in-app copy for every recipient
+  const log = await db.collection('sent_log').add({ title, body, users: uids.length, recipients: uids, readBy: [], at: FieldValue.serverTimestamp() });
   for (let i = 0; i < uids.length; i += 450) {
     const batch = db.batch();
-    uids.slice(i, i + 450).forEach(u => batch.set(db.collection(`inbox/${u}/items`).doc(), { title, body, at: FieldValue.serverTimestamp(), read: false }));
+    uids.slice(i, i + 450).forEach(u => batch.set(db.collection(`inbox/${u}/items`).doc(), { title, body, at: FieldValue.serverTimestamp(), read: false, logId: log.id }));
     await batch.commit();
   }
-  await db.collection('sent_log').add({ title, body, users: uids.length, at: FieldValue.serverTimestamp() });
 }
 
 async function send(uids, title, body) {
@@ -87,49 +91,58 @@ for (const team of teams) {
 
   for (const date of [today, today + DAY]) {
     if (isoDow(date) !== team.weekday) continue;
-    const mid = `${team.id}_${ymd(date)}`;
     const opens = date - 17 * H, closes = date + 12 * H;
     const isToday = date === today;
-    const [matchS, votesS] = await Promise.all([db.doc('matches/' + mid).get(), db.collection(`matches/${mid}/votes`).get()]);
-    const match = matchS.exists ? matchS.data() : {};
 
-    if (match.cancelled) {
-      await once(`cancel_${mid}`, () => send(members.map(p => p.id), '❌ إلغاء المباراة', `${when}${match.reason ? ' – السبب: ' + match.reason : ''}`));
-      continue;
-    }
-
-    const votes = votesS.docs.map(d => ({ id: d.id, ...d.data() }));
-    const ins = votes.filter(v => v.status === 'in' && v.inAt).sort((a, c) => a.inAt.toMillis() - c.inAt.toMillis());
-    const attending = ins.slice(0, max).map(v => v.id), waiting = ins.slice(max).map(v => v.id);
-    const voted = new Set(votes.map(v => v.id));
-    const nonVoters = canVote.filter(p => !voted.has(p.id)).map(p => p.id);
-
-    // 1) voting opens: 10:00 the day before
+    // 1) voting opens: 10:00 the day before (one message per team/day)
     if (!isToday && now >= opens) {
-      await once(`open_${mid}`, () => send(canVote.map(p => p.id), '🗳️ التصويت مفتوح', `مباراة غداً – ${when}. سجّل حضورك أو اعتذارك قبل 3 عصراً غداً.`));
-    }
-    if (isToday && hour >= 9 && now < closes + 6 * H) {
-      // 2) match-day reminder to attendees
-      await once(`remind_${mid}`, () => send(attending, '⚽ مباراة اليوم', `${when}. الحاضرون حتى الآن: ${attending.length}.`));
-    }
-    if (isToday && hour >= 12 && now < closes && attending.length < min) {
-      // 3) noon: fewer than the minimum → non-voters and admins
-      await once(`low_${mid}`, () => send([...nonVoters, ...adminIds], '⚠️ العدد غير مكتمل', `${team.name}: الحاضرون ${attending.length} فقط من ${min}. صوّت قبل الساعة 3 عصراً.`));
-    }
-    if (isToday && hour >= 14 && now < closes && attending.length < max) {
-      // 4) closing soon: under the maximum → non-voters
-      await once(`close_${mid}`, () => send(nonVoters, '⏰ التصويت يُغلق قريباً', `${team.name}: يُغلق التصويت الساعة 3 عصراً. الحاضرون ${attending.length}/${max}.`));
+      await once(`open_${team.id}_${ymd(date)}`, () => send(canVote.map(p => p.id), '🗳️ التصويت مفتوح', `مباراة غداً – ${when}. سجّل حضورك أو اعتذارك قبل 3 عصراً غداً.`));
     }
 
-    // 5) waitlist changes while voting is open
-    if (now >= opens && now < closes + H) {
-      const stRef = db.doc('notif_state/' + mid);
-      const prev = (await stRef.get()).data() || { attending: [], waiting: [] };
-      const promoted = attending.filter(id => prev.waiting.includes(id));
-      const newWait = waiting.filter(id => !prev.waiting.includes(id) && !prev.attending.includes(id));
-      for (const id of promoted) await send([id], '✅ انتقلت إلى قائمة الحضور', `${when}. تم نقلك من الانتظار إلى الحضور.`);
-      for (const id of newWait) await send([id], '⏳ قائمة الانتظار', `${team.name}: اكتمل العدد (${max}). أنت رقم ${waiting.indexOf(id) + 1} في الانتظار وستُبلَّغ إذا اعتذر أحد.`);
-      if (!DRY) await stRef.set({ attending, waiting, at: FieldValue.serverTimestamp() });
+    for (const slot of teamSlots(team)) {
+      const two = teamSlots(team).length > 1;
+      const mid = `${team.id}_${ymd(date)}${slot ? '_' + slot : ''}`;
+      const name = two ? `${team.name} (${slot ? 'الساعة الثانية' : 'الساعة الأولى'} – ${slotCat(team, slot)})` : team.name;
+      const whenS = `${name}: ${DAYS[team.weekday]} ${fmt12(slotTime(team, slot))}${team.stadium ? ' – ' + team.stadium : ''}`;
+      const slotMembers = members.filter(p => playerHours(p, team).includes(slot));
+      const slotCanVote = canVote.filter(p => playerHours(p, team).includes(slot));
+      const [matchS, votesS] = await Promise.all([db.doc('matches/' + mid).get(), db.collection(`matches/${mid}/votes`).get()]);
+      const match = matchS.exists ? matchS.data() : {};
+
+      if (match.cancelled) {
+        await once(`cancel_${mid}`, () => send(slotMembers.map(p => p.id), '❌ إلغاء المباراة', `${whenS}${match.reason ? ' – السبب: ' + match.reason : ''}`));
+        continue;
+      }
+
+      const votes = votesS.docs.map(d => ({ id: d.id, ...d.data() }));
+      const ins = votes.filter(v => v.status === 'in' && v.inAt).sort((a, c) => a.inAt.toMillis() - c.inAt.toMillis());
+      const attending = ins.slice(0, max).map(v => v.id), waiting = ins.slice(max).map(v => v.id);
+      const voted = new Set(votes.map(v => v.id));
+      const nonVoters = slotCanVote.filter(p => !voted.has(p.id)).map(p => p.id);
+
+      if (isToday && hour >= 9 && now < closes + 6 * H) {
+        // 2) match-day reminder to attendees
+        await once(`remind_${mid}`, () => send(attending, '⚽ مباراة اليوم', `${whenS}. الحاضرون حتى الآن: ${attending.length}.`));
+      }
+      if (isToday && hour >= 12 && now < closes && attending.length < min) {
+        // 3) noon: fewer than the minimum → non-voters and admins
+        await once(`low_${mid}`, () => send([...nonVoters, ...adminIds], '⚠️ العدد غير مكتمل', `${name}: الحاضرون ${attending.length} فقط من ${min}. صوّت قبل الساعة 3 عصراً.`));
+      }
+      if (isToday && hour >= 14 && now < closes && attending.length < max) {
+        // 4) closing soon: under the maximum → non-voters
+        await once(`close_${mid}`, () => send(nonVoters, '⏰ التصويت يُغلق قريباً', `${name}: يُغلق التصويت الساعة 3 عصراً. الحاضرون ${attending.length}/${max}.`));
+      }
+
+      // 5) waitlist changes while voting is open
+      if (now >= opens && now < closes + H) {
+        const stRef = db.doc('notif_state/' + mid);
+        const prev = (await stRef.get()).data() || { attending: [], waiting: [] };
+        const promoted = attending.filter(id => prev.waiting.includes(id));
+        const newWait = waiting.filter(id => !prev.waiting.includes(id) && !prev.attending.includes(id));
+        for (const id of promoted) await send([id], '✅ انتقلت إلى قائمة الحضور', `${whenS}. تم نقلك من الانتظار إلى الحضور.`);
+        for (const id of newWait) await send([id], '⏳ قائمة الانتظار', `${name}: اكتمل العدد (${max}). أنت رقم ${waiting.indexOf(id) + 1} في الانتظار وستُبلَّغ إذا اعتذر أحد.`);
+        if (!DRY) await stRef.set({ attending, waiting, at: FieldValue.serverTimestamp() });
+      }
     }
   }
 
@@ -144,9 +157,25 @@ for (const team of teams) {
 const bs = await db.collection('broadcasts').where('sent', '==', false).get();
 for (const d of bs.docs) {
   const x = d.data();
-  const target = players.filter(p => p.status === 'active' && (!x.teamIds?.length || (p.teams || []).some(t => x.teamIds.includes(t)))).map(p => p.id);
+  const target = players.filter(p => ['active', 'inactive', 'injured', 'work'].includes(p.status) && (!x.teamIds?.length || (p.teams || []).some(t => x.teamIds.includes(t)))).map(p => p.id);
   const count = await send([...new Set([...target, ...adminIds])], x.title, x.body);
   if (!DRY) await d.ref.update({ sent: true, count, sentAt: FieldValue.serverTimestamp() });
+}
+
+// 8) login-code resets requested by the admin
+const resets = await db.collection('code_resets').where('done', '==', false).get();
+for (const d of resets.docs) {
+  const { uid, name } = d.data();
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  try {
+    if (!DRY) {
+      await admin.auth().updateUser(uid, { password: code });
+      await db.doc('players_private/' + uid).set({ code }, { merge: true });
+      await d.ref.update({ done: true, doneAt: FieldValue.serverTimestamp() });
+    }
+    console.log(`code reset: ${name || uid}`);
+    await send(adminIds, '🔑 كود جديد جاهز', `تم إنشاء كود جديد لـ ${name || 'اللاعب'}. أرسله له من زر 🔑 في صفحة اللاعبين.`);
+  } catch (e) { console.error('reset failed', uid, e.message); }
 }
 
 console.log(`done – ${total} notifications delivered`);
