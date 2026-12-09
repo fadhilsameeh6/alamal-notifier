@@ -212,6 +212,34 @@ for (const d of bs.docs) {
 }
 
 // 8) login-code resets requested by the admin
+// ---- captain's gift: tell the player (one message per player, all days/months together) ----
+const giftsS = await db.collection('payments').where('type', '==', 'gift').where('notified', '==', false).get();
+if (!giftsS.empty) {
+  const byUid = {};
+  giftsS.docs.forEach(d => (byUid[d.data().uid] ||= []).push(d));
+  for (const [uid, docs] of Object.entries(byUid)) {
+    const what = docs.map(d => { const x = d.data(); return `${teams.find(t => t.id === x.teamId)?.name || ''} (${+x.month.slice(4)}/${x.month.slice(0, 4)})`; }).join('، ');
+    await send([uid], '🎁 هدية من الكابتن', `اشتراكك مجاني هدية من الكابتن: ${what}.`);
+    if (!DRY) await Promise.all(docs.map(d => d.ref.update({ notified: true })));
+  }
+}
+
+// ---- polls: reminder 3 hours before closing → eligible members who have not voted ----
+const pollsS = await db.collection('polls').where('closesAt', '>', new Date(now)).where('closesAt', '<=', new Date(now + 3 * H)).get();
+for (const d of pollsS.docs) {
+  const p = d.data();
+  if (p.closed || p.remind === false) continue;
+  await once(`pollrem_${d.id}`, async () => {
+    await loadPlayers();
+    const voted = new Set((await db.collection(`polls/${d.id}/votes`).get()).docs.map(v => v.id));
+    const target = players.filter(pl => ['active', 'inactive', 'injured', 'work'].includes(pl.status)
+      && (!(p.teamIds || []).length || (pl.teams || []).some(t => p.teamIds.includes(t))) && !voted.has(pl.id)).map(pl => pl.id);
+    const c = new Date(p.closesAt.toMillis() + 3 * H);
+    const at = fmt12(`${c.getUTCHours()}:${String(c.getUTCMinutes()).padStart(2, '0')}`);
+    return send(target, '📊 الاستبيان يُغلق قريباً', `${p.question} – صوّت قبل الساعة ${at} من الصفحة الرئيسية.`);
+  });
+}
+
 const resets = await db.collection('code_resets').where('done', '==', false).get();
 if (!resets.empty) await loadAdmins();
 for (const d of resets.docs) {
