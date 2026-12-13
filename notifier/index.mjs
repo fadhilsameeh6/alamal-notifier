@@ -145,7 +145,7 @@ for (const team of teams) {
       }
 
       // match opened to every category → tell all other active players (once)
-      if (match.openToAll && now >= opens && now < closes) {
+      if (match.openToAll && !team.hidden && now >= opens && now < closes) {
         const inSlot = new Set(slotMembers.map(p => p.id));
         const others = players.filter(p => p.status === 'active' && !inSlot.has(p.id)).map(p => p.id);
         await once(`openall_${mid}`, () => send(others, '📣 مباراة مفتوحة لكل الفئات', `${whenS}. التصويت مفتوح لجميع اللاعبين لهذه المباراة فقط – سجّل حضورك قبل 2 ظهراً.`));
@@ -212,6 +212,19 @@ for (const d of bs.docs) {
 }
 
 // 8) login-code resets requested by the admin
+// ---- new assistant admin: tell him what he manages ----
+const PERMS = { notify: 'إرسال الإشعارات', matches: 'إدارة المباريات', follow: 'متابعة البطاقات', payments: 'تسجيل الاشتراكات',
+  status: 'تغيير حالة اللاعبين', assign: 'توزيع اللاعبين على الأيام', add: 'إضافة واستيراد لاعبين', codes: 'إرسال الأكواد',
+  reports: 'مشاهدة التقارير', pages: 'تعديل الصفحات' };
+const newAdmins = await db.collection('admins').where('welcomed', '==', false).get();
+for (const d of newAdmins.docs) {
+  const a = d.data();
+  const days = (a.teams || []).map(id => teams.find(t => t.id === id)?.name).filter(Boolean).join('، ') || '—';
+  const perms = Object.keys(PERMS).filter(k => a.perms?.[k]).map(k => PERMS[k]).join('، ') || '—';
+  await send([d.id], '🛡️ تم تعيينك مشرفاً', `الأيام: ${days}. الصلاحيات: ${perms}. أغلق التطبيق وافتحه لتظهر لك أدوات الإشراف.`);
+  if (!DRY) await d.ref.update({ welcomed: true });
+}
+
 // ---- captain's gift: tell the player (one message per player, all days/months together) ----
 const giftsS = await db.collection('payments').where('type', '==', 'gift').where('notified', '==', false).get();
 if (!giftsS.empty) {
