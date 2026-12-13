@@ -212,6 +212,49 @@ for (const d of bs.docs) {
 }
 
 // 8) login-code resets requested by the admin
+// ---- attendance stats for finished matches (read by the attendance report) ----
+// mid = <teamId>_<YYYYMMDD>[_1]; a match is finished at midnight Baghdad after its day
+function statsFromVotes(voteDocs, max) {
+  const ins = voteDocs.filter(v => v.status === 'in').length, outs = voteDocs.filter(v => v.status === 'out').length;
+  const attending = Math.min(ins, max);
+  return { attending, waiting: ins - attending, excused: outs };
+}
+async function writeStats(mid, votes, matchData) {
+  const m = mid.match(/^(.+)_(\d{8})(?:_(\d))?$/); if (!m) return;
+  const team = teams.find(t => t.id === m[1]); if (!team) return;
+  const st = matchData?.cancelled ? { attending: 0, waiting: 0, excused: 0, cancelled: true } : statsFromVotes(votes, team.max || 16);
+  if (!DRY) await db.doc('match_stats/' + mid).set({ teamId: m[1], date: m[2], month: m[2].slice(0, 6), slot: Number(m[3] || 0), ...st });
+}
+if (FULL) {
+  // one-time backfill of every past match
+  const bfRef = db.doc('notif_meta/statsBackfill');
+  if (!(await bfRef.get()).exists && typeof db.collectionGroup === 'function') {
+    const all = await db.collectionGroup('votes').get();
+    const byMid = {};
+    all.docs.forEach(v => { const parent = v.ref.parent.parent; if (parent && parent.parent.id === 'matches') (byMid[parent.id] ||= []).push(v.data()); });
+    let n = 0;
+    for (const [mid, vs] of Object.entries(byMid)) {
+      const dk = (mid.match(/_(\d{8})(?:_\d)?$/) || [])[1]; if (!dk) continue;
+      const d = Date.UTC(+dk.slice(0, 4), +dk.slice(4, 6) - 1, +dk.slice(6, 8));
+      if (now < d + DAY - 3 * H) continue; // not finished yet
+      await writeStats(mid, vs, (await db.doc('matches/' + mid).get()).data()); n++;
+    }
+    if (!DRY) await bfRef.set({ at: FieldValue.serverTimestamp(), matches: n });
+    console.log(`stats backfill: ${n} matches`);
+  }
+  // the last 3 days, matches not counted yet
+  for (const team of teams) for (let back = 1; back <= 3; back++) {
+    const date = today - back * DAY;
+    if (isoDow(date) !== team.weekday) continue;
+    for (const slot of teamSlots(team)) {
+      const mid = team.id + '_' + ymd(date) + (slot ? '_' + slot : '');
+      if ((await db.doc('match_stats/' + mid).get()).exists) continue;
+      const [vs, md] = await Promise.all([db.collection(`matches/${mid}/votes`).get(), db.doc('matches/' + mid).get()]);
+      await writeStats(mid, vs.docs.map(v => v.data()), md.data());
+    }
+  }
+}
+
 // ---- new assistant admin: tell him what he manages ----
 const PERMS = { notify: 'إرسال الإشعارات', matches: 'إدارة المباريات', follow: 'متابعة البطاقات', payments: 'تسجيل الاشتراكات',
   status: 'تغيير حالة اللاعبين', assign: 'توزيع اللاعبين على الأيام', add: 'إضافة واستيراد لاعبين', codes: 'إرسال الأكواد',
