@@ -29,6 +29,9 @@ const slotTime = (t, i) => { if (!t.time || !i) return t.time; const [h, m] = t.
 const playerHours = (p, t) => p.hours?.[t.id] ?? [0, 1];
 const fmt12 = t => { if (!t) return ''; let [h, m] = t.split(':').map(Number); const s = h >= 12 ? 'م' : 'ص'; h = h % 12 || 12; return `${h}:${String(m).padStart(2, '0')} ${s}`; };
 
+// merged day: one entry per player from both hours (an "in" wins over any other vote)
+const mergeVotes = (a, b) => { const by = new Map(a.map(v => [v.id, v])); b.forEach(o => { const v = by.get(o.id); if (!v || (o.status === 'in' && v.status !== 'in')) by.set(o.id, o); }); return [...by.values()]; };
+
 // attending order: the day's own players by vote time, then invited guests
 const orderIns = votes => votes.filter(v => v.status === 'in' && v.inAt)
   .sort((a, c) => (a.guest ? 1 : 0) - (c.guest ? 1 : 0) || a.inAt.toMillis() - c.inAt.toMillis());
@@ -111,7 +114,7 @@ async function once(key, fn) {
 
 if (FULL) { await loadPlayers(); await loadAdmins(); await loadPaid(); }
 for (const team of teams) {
-  const max = team.max || 16, min = team.min || 12;
+  const maxT = team.max || 16, min = team.min || 12;
   const when = `${team.name}: ${DAYS[team.weekday]} ${fmt12(team.time)}${team.stadium ? ' – ' + team.stadium : ''}`;
   let members = [], canVote = [];
   const isPaid = p => paid.has(`${team.id}_${p.id}_${monthKey}`);
@@ -137,7 +140,7 @@ for (const team of teams) {
     for (const slot of teamSlots(team)) {
       const two = teamSlots(team).length > 1;
       const mid = `${team.id}_${ymd(date)}${slot ? '_' + slot : ''}`;
-      const name = two ? `${team.name} (${slot ? 'الساعة الثانية' : 'الساعة الأولى'} – ${slotCat(team, slot)})` : team.name;
+      let name = two ? `${team.name} (${slot ? 'الساعة الثانية' : 'الساعة الأولى'} – ${slotCat(team, slot)})` : team.name;
       const [matchS, votesS] = await Promise.all([db.doc('matches/' + mid).get(), db.collection(`matches/${mid}/votes`).get()]);
       const match = matchS.exists ? matchS.data() : {};
       // the admin may extend (or reopen) voting for this match only
@@ -145,10 +148,12 @@ for (const team of teams) {
       // time changed by the admin for this date only: 'swap' (hours trade places) or 'merge' (both start at hour 1)
       const mode = two ? match.timeMode || (match.swapped ? 'swap' : '') : '';
       const effSlot = mode === 'swap' ? 1 - slot : mode === 'merge' ? 0 : slot;
-      const whenS = `${name}: ${DAYS[team.weekday]} ${fmt12(slotTime(team, effSlot))}${mode === 'merge' ? ' (الساعتان معاً)' : ''}${team.stadium ? ' – ' + team.stadium : ''}`;
+      if (mode === 'merge') name = `${team.name} (مختلط)`;
+      const whenS = `${name}: ${DAYS[team.weekday]} ${fmt12(slotTime(team, effSlot))}${mode === 'merge' ? ' – ساعتان، الفئتان معاً' : ''}${team.stadium ? ' – ' + team.stadium : ''}`;
       if ((match.cancelled || match.openToAll) && !members.length) await loadMembers();
-      const slotMembers = members.filter(p => playerHours(p, team).includes(slot));
-      const slotCanVote = canVote.filter(p => playerHours(p, team).includes(slot));
+      const merged = mode === 'merge';
+      const slotMembers = members.filter(p => merged || playerHours(p, team).includes(slot));
+      const slotCanVote = canVote.filter(p => merged || playerHours(p, team).includes(slot));
 
       if (match.cancelled) {
         await once(`cancel_${mid}`, () => send(slotMembers.map(p => p.id), '❌ إلغاء المباراة', `${whenS}${match.reason ? ' – السبب: ' + match.reason : ''}`));
@@ -162,9 +167,13 @@ for (const team of teams) {
         await once(`openall_${mid}`, () => send(others, '📣 مباراة مفتوحة لكل الفئات', `${whenS}. التصويت مفتوح لجميع اللاعبين لهذه المباراة فقط – سجّل حضورك قبل 2 ظهراً.`));
       }
 
-      const votes = votesS.docs.map(d => ({ id: d.id, ...d.data() }));
+      // merged day: one vote for both hours, handled once on the first hour (the second hour only sends cancellations)
+      if (merged && slot === 1) continue;
+      let votes = votesS.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (merged) votes = mergeVotes(votes, (await db.collection(`matches/${team.id}_${ymd(date)}_1/votes`).get()).docs.map(d => ({ id: d.id, ...d.data() })));
       // originals first, then invited guests; referees, "moved" and water-only votes are not players
       const ins = orderIns(votes);
+      const max = merged ? team.mergeMax || 22 : maxT; // merged day: one bigger list
       const attending = ins.slice(0, max).map(v => v.id), waiting = ins.slice(max).map(v => v.id);
       const voted = new Set(votes.map(v => v.id));
       const nonVoters = slotCanVote.filter(p => !voted.has(p.id)).map(p => p.id);
@@ -180,7 +189,7 @@ for (const team of teams) {
       if (isToday && hour >= 13 && now < closes0 && attending.length < max) {
         // 4) closing soon (13:00): under the maximum → non-voters
         if (!members.length) await loadMembers();
-        const nv = canVote.filter(p => playerHours(p, team).includes(slot) && !voted.has(p.id)).map(p => p.id);
+        const nv = canVote.filter(p => (merged || playerHours(p, team).includes(slot)) && !voted.has(p.id)).map(p => p.id);
         await once(`close_${mid}`, () => send(nv, '⏰ التصويت يُغلق قريباً', `${name}: يُغلق التصويت الساعة 2 ظهراً. الحاضرون ${attending.length}/${max}.`));
       }
 
@@ -242,7 +251,7 @@ function statsFromVotes(voteDocs, max) {
 async function writeStats(mid, votes, matchData) {
   const m = mid.match(/^(.+)_(\d{8})(?:_(\d))?$/); if (!m) return;
   const team = teams.find(t => t.id === m[1]); if (!team) return;
-  const st = matchData?.cancelled ? { attending: 0, waiting: 0, excused: 0, cancelled: true } : statsFromVotes(votes, team.max || 16);
+  const st = matchData?.cancelled ? { attending: 0, waiting: 0, excused: 0, cancelled: true } : statsFromVotes(votes, matchData?.timeMode === 'merge' ? team.mergeMax || 22 : team.max || 16);
   if (!DRY) await db.doc('match_stats/' + mid).set({ teamId: m[1], date: m[2], month: m[2].slice(0, 6), slot: Number(m[3] || 0), ...st });
 }
 if (FULL) {
@@ -270,7 +279,15 @@ if (FULL) {
       const mid = team.id + '_' + ymd(date) + (slot ? '_' + slot : '');
       if ((await db.doc('match_stats/' + mid).get()).exists) continue;
       const [vs, md] = await Promise.all([db.collection(`matches/${mid}/votes`).get(), db.doc('matches/' + mid).get()]);
-      await writeStats(mid, vs.docs.map(v => v.data()), md.data());
+      const mdata = md.data();
+      if (mdata?.timeMode === 'merge' && teamSlots(team).length > 1) {
+        // merged day: all votes counted once on the first hour; the second hour is marked as merged
+        if (slot === 1) { if (!DRY) await db.doc('match_stats/' + mid).set({ teamId: team.id, date: ymd(date), month: ymd(date).slice(0, 6), slot: 1, attending: 0, waiting: 0, excused: 0, merged: true }); continue; }
+        const v1 = await db.collection(`matches/${mid}_1/votes`).get();
+        await writeStats(mid, mergeVotes(vs.docs.map(v => ({ id: v.id, ...v.data() })), v1.docs.map(v => ({ id: v.id, ...v.data() }))), mdata);
+        continue;
+      }
+      await writeStats(mid, vs.docs.map(v => v.data()), mdata);
     }
   }
 }
