@@ -1,6 +1,6 @@
 // Scheduled notifier for Al-Aamal. Runs every 10 minutes on GitHub Actions.
 // Light runs (every 10 min): admin broadcasts, code resets, waitlist moves, cancellations.
-// Full run (about once an hour): everything else (voting open, reminders, low-count / closing alerts, payments).
+// Full run (first run of each Baghdad hour 9–13 only, plus a safety run after 20h): voting open, reminders, low-count / closing alerts, payments, stats, gifts.
 // Needs the secret FIREBASE_SA (service account JSON). Every message is sent at most once (notif_log).
 import admin from 'firebase-admin';
 
@@ -29,15 +29,24 @@ const slotTime = (t, i) => { if (!t.time || !i) return t.time; const [h, m] = t.
 const playerHours = (p, t) => p.hours?.[t.id] ?? [0, 1];
 const fmt12 = t => { if (!t) return ''; let [h, m] = t.split(':').map(Number); const s = h >= 12 ? 'م' : 'ص'; h = h % 12 || 12; return `${h}:${String(m).padStart(2, '0')} ${s}`; };
 
+// attending order: the day's own players by vote time, then invited guests
+const orderIns = votes => votes.filter(v => v.status === 'in' && v.inAt)
+  .sort((a, c) => (a.guest ? 1 : 0) - (c.guest ? 1 : 0) || a.inAt.toMillis() - c.inAt.toMillis());
+
 // Voting closes 14:00 Baghdad on match day (date + 11h); closing alert at 13:00.
 const CLOSE_H = 11;
 
-// full run about once an hour (also forced by FULL=1 from the manual "Run workflow" button)
+// full runs (also forced by FULL=1 from the manual "Run workflow" button)
 const metaRef = db.doc('notif_meta/run');
 const lastFull = (await metaRef.get()).data()?.lastFull?.toMillis?.() || 0;
-// first run of every clock hour (Baghdad) is a full run, so 10:00 / 12:00 / 13:00 alerts go out within ~10 minutes
+// full runs only in the hours that have scheduled alerts (Baghdad 9–13: reminders, voting opens, noon, closing);
+// the first run of each of those hours is full. Outside them every run is light (saves most of the reads).
+// A safety full run also happens if none ran for 20 hours (stats, gifts, clean-up).
 const hourOf = ms => Math.floor((ms + 3 * H) / H);
-const FULL = process.env.FULL === '1' || hourOf(now) !== hourOf(lastFull) || now - lastFull >= 55 * 60e3;
+const bHour = new Date(now + 3 * H).getUTCHours();
+const FULL_HOURS = [9, 10, 11, 12, 13];
+const FULL = process.env.FULL === '1' || now - lastFull >= 20 * H
+  || (FULL_HOURS.includes(bHour) && (hourOf(now) !== hourOf(lastFull) || now - lastFull >= 55 * 60e3));
 console.log(FULL ? 'FULL run' : 'light run');
 
 const teamsS = await db.collection('teams').get();
@@ -115,10 +124,10 @@ for (const team of teams) {
 
   for (const date of [today, today + DAY]) {
     if (isoDow(date) !== team.weekday) continue;
-    const opens = date - 17 * H, closes = date + CLOSE_H * H;
+    const opens = date - 17 * H, closes0 = date + CLOSE_H * H;
     const isToday = date === today;
-    // light runs only look at matches that are in (or just after) their voting window
-    if (!FULL && !(now >= opens && now < closes + 6 * H)) continue;
+    // light runs only look at matches that are in (or just after) their voting window (an extension ends before kick-off)
+    if (!FULL && !(now >= opens && now < closes0 + 8 * H)) continue;
 
     // 1) voting opens: 10:00 the day before (one message per team/day)
     if (!isToday && now >= opens) {
@@ -131,6 +140,8 @@ for (const team of teams) {
       const name = two ? `${team.name} (${slot ? 'الساعة الثانية' : 'الساعة الأولى'} – ${slotCat(team, slot)})` : team.name;
       const [matchS, votesS] = await Promise.all([db.doc('matches/' + mid).get(), db.collection(`matches/${mid}/votes`).get()]);
       const match = matchS.exists ? matchS.data() : {};
+      // the admin may extend (or reopen) voting for this match only
+      const closes = Math.max(closes0, match.closeAt?.toMillis?.() || 0);
       // time changed by the admin for this date only: 'swap' (hours trade places) or 'merge' (both start at hour 1)
       const mode = two ? match.timeMode || (match.swapped ? 'swap' : '') : '';
       const effSlot = mode === 'swap' ? 1 - slot : mode === 'merge' ? 0 : slot;
@@ -152,7 +163,8 @@ for (const team of teams) {
       }
 
       const votes = votesS.docs.map(d => ({ id: d.id, ...d.data() }));
-      const ins = votes.filter(v => v.status === 'in' && v.inAt).sort((a, c) => a.inAt.toMillis() - c.inAt.toMillis());
+      // originals first, then invited guests; referees, "moved" and water-only votes are not players
+      const ins = orderIns(votes);
       const attending = ins.slice(0, max).map(v => v.id), waiting = ins.slice(max).map(v => v.id);
       const voted = new Set(votes.map(v => v.id));
       const nonVoters = slotCanVote.filter(p => !voted.has(p.id)).map(p => p.id);
@@ -165,7 +177,7 @@ for (const team of teams) {
         // 3) noon: fewer than the minimum → non-voters and admins
         await once(`low_${mid}`, () => send([...nonVoters, ...adminsFor(team.id)], '⚠️ العدد غير مكتمل', `${name}: الحاضرون ${attending.length} فقط من ${min}. صوّت قبل الساعة 2 ظهراً.`));
       }
-      if (isToday && hour >= 13 && now < closes && attending.length < max) {
+      if (isToday && hour >= 13 && now < closes0 && attending.length < max) {
         // 4) closing soon (13:00): under the maximum → non-voters
         if (!members.length) await loadMembers();
         const nv = canVote.filter(p => playerHours(p, team).includes(slot) && !voted.has(p.id)).map(p => p.id);
@@ -173,7 +185,7 @@ for (const team of teams) {
       }
 
       // 5) waitlist changes while voting is open
-      if (now >= opens && now < closes + H) {
+      if (now >= opens && now < Math.max(closes0 + H, closes)) {
         const stRef = db.doc('notif_state/' + mid);
         const prev = (await stRef.get()).data() || { attending: [], waiting: [] };
         const promoted = attending.filter(id => prev.waiting.includes(id));
@@ -198,15 +210,21 @@ const bs = await db.collection('broadcasts').where('sent', '==', false).get();
 if (!bs.empty) { await loadPlayers(); await loadAdmins(); }
 for (const d of bs.docs) {
   const x = d.data();
-  let target;
-  if (x.voters?.length) {
+  let target, toAdmins = true;
+  if (x.uids?.length) {
+    // chosen players (extension: non-voters / a player picked by search; the other hour's invitees)
+    target = x.uids; toAdmins = false;
+  } else if (x.toTeams?.length) {
+    // invitation to players of other days
+    target = players.filter(p => p.status === 'active' && (p.teams || []).some(t => x.toTeams.includes(t))).map(p => p.id); toAdmins = false;
+  } else if (x.voters?.length) {
     // time change for one day: only players who voted (attending, waiting or excused) in those matches
     const vs = await Promise.all(x.voters.map(mid => db.collection(`matches/${mid}/votes`).get()));
     target = vs.flatMap(s => s.docs.map(v => v.id));
   } else {
     target = players.filter(p => ['active', 'inactive', 'injured', 'work'].includes(p.status) && (!x.teamIds?.length || (p.teams || []).some(t => x.teamIds.includes(t)))).map(p => p.id);
   }
-  const extraAdmins = x.teamIds?.length ? [...new Set(x.teamIds.flatMap(adminsFor))] : admins.map(a => a.id);
+  const extraAdmins = !toAdmins ? [] : x.teamIds?.length ? [...new Set(x.teamIds.flatMap(adminsFor))] : admins.map(a => a.id);
   const count = await send([...new Set([...target, ...extraAdmins])], x.title, x.body);
   if (!DRY) await d.ref.update({ sent: true, count, sentAt: FieldValue.serverTimestamp() });
 }
@@ -217,7 +235,9 @@ for (const d of bs.docs) {
 function statsFromVotes(voteDocs, max) {
   const ins = voteDocs.filter(v => v.status === 'in').length, outs = voteDocs.filter(v => v.status === 'out').length;
   const attending = Math.min(ins, max);
-  return { attending, waiting: ins - attending, excused: outs };
+  return { attending, waiting: ins - attending, excused: outs,
+    referees: voteDocs.filter(v => v.status === 'ref').length, water: voteDocs.filter(v => v.water).length,
+    guests: voteDocs.filter(v => v.status === 'in' && v.guest).length };
 }
 async function writeStats(mid, votes, matchData) {
   const m = mid.match(/^(.+)_(\d{8})(?:_(\d))?$/); if (!m) return;
@@ -311,6 +331,28 @@ for (const d of resets.docs) {
     const ownerIds = admins.filter(a => a.role === 'owner').map(a => a.id);
     await send([...new Set([...ownerIds, ...(by ? [by] : [])])], '🔑 كود جديد جاهز', `تم إنشاء كود جديد لـ ${name || 'اللاعب'}. أرسله له من زر 🔑 في صفحة اللاعبين.`);
   } catch (e) { console.error('reset failed', uid, e.message); }
+}
+
+// ---- permanent referees: this month's subscription is a gift (amount 0) on every day they play ----
+if (FULL) {
+  await loadPlayers(); await loadPaid();
+  let n = 0;
+  for (const p of players.filter(p => p.permRef && p.status === 'active')) {
+    for (const t of p.teams || []) {
+      const id = `${t}_${p.id}_${monthKey}`;
+      if (paid.has(id)) continue;
+      if (!DRY) await db.doc('payments/' + id).set({ teamId: t, uid: p.id, month: monthKey, type: 'gift', amount: 0, auto: 'permRef', notified: true, at: FieldValue.serverTimestamp(), by: 'auto' });
+      paid.add(id); n++;
+    }
+  }
+  if (n) console.log(`permanent referee gifts: ${n}`);
+  // invitations of finished matches no longer need to be listed for players
+  const go = await db.collection('matches').where('guestOpen', '==', true).get();
+  for (const d of go.docs) {
+    const dk = d.data().date; if (!dk) continue;
+    const dd = Date.UTC(+dk.slice(0, 4), +dk.slice(4, 6) - 1, +dk.slice(6, 8));
+    if (now >= dd + DAY - 3 * H && !DRY) await d.ref.update({ guestOpen: false });
+  }
 }
 
 if (FULL && !DRY) await metaRef.set({ lastFull: FieldValue.serverTimestamp() });
