@@ -322,7 +322,8 @@ const pollsS = await db.collection('polls').where('closesAt', '>', new Date(now)
 for (const d of pollsS.docs) {
   const p = d.data();
   if (p.closed || p.remind === false) continue;
-  await once(`pollrem_${d.id}`, async () => {
+  // an extended poll gets a new reminder (the key carries the closing time; the first closing time keeps the old key)
+  await once(p.extended ? `pollrem_${d.id}_${p.closesAt.toMillis()}` : `pollrem_${d.id}`, async () => {
     await loadPlayers();
     const voted = new Set((await db.collection(`polls/${d.id}/votes`).get()).docs.map(v => v.id));
     const target = players.filter(pl => ['active', 'inactive', 'injured', 'work'].includes(pl.status)
