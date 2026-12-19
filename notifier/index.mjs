@@ -76,6 +76,7 @@ async function saveInbox(uids, title, body) {
     uids.slice(i, i + 450).forEach(u => batch.set(db.collection(`inbox/${u}/items`).doc(), { title, body, at: FieldValue.serverTimestamp(), read: false, logId: log.id }));
     await batch.commit();
   }
+  return log.id;
 }
 
 async function send(uids, title, body) {
@@ -84,7 +85,7 @@ async function send(uids, title, body) {
   const tokens = [...new Set(uids.flatMap(u => tokensByUid[u] || []))];
   console.log(`→ ${title} | ${uids.length} users, ${tokens.length} devices`);
   if (DRY || !uids.length) return 0;
-  await saveInbox(uids, title, body);
+  const logId = await saveInbox(uids, title, body);
   if (!tokens.length) return 0;
   let ok = 0;
   for (let i = 0; i < tokens.length; i += 500) {
@@ -92,7 +93,9 @@ async function send(uids, title, body) {
     const res = await fcm.sendEachForMulticast({
       tokens: batch,
       notification: { title, body },
-      webpush: { notification: { icon: APP_URL + '/icons/v4-logo-192.png', dir: 'rtl', lang: 'ar' }, fcmOptions: { link: APP_URL } }
+      // tapping it opens the app's inbox at this notification (counts as read)
+      data: { logId },
+      webpush: { notification: { icon: APP_URL + '/icons/v4-logo-192.png', dir: 'rtl', lang: 'ar', tag: 'n_' + logId }, fcmOptions: { link: `${APP_URL}/?n=${logId}` } }
     });
     ok += res.successCount;
     await Promise.all(res.responses.map((r, j) => {
